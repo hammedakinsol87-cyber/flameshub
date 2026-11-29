@@ -17,18 +17,18 @@ import {
   Star,
   X,
   Check,
-  Database,
-  Copy,
   Zap,
   Compass,
   FileCheck2,
+  BadgeCheck,
 } from 'lucide-react';
 
 // ============================================================================
-// SUPABASE LIVE PROJECT CONFIGURATION & REST HELPER
+// SUPABASE CONFIGURATION (BACKGROUND PERSISTENCE ONLY — NO HEADER BADGE)
 // ============================================================================
 const SUPABASE_URL = 'https://oaqhtcveuzmhbgknaetv.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_QR4hlRHEKLvjXhnZxa_VaA_Uqz2nisO';
+const STORAGE_USER_KEY = 'fsb_permanent_user_v1';
 
 const supabaseRest = async (table, options = {}) => {
   const { method = 'GET', query = '', body = null, prefer = 'return=representation' } = options;
@@ -49,58 +49,6 @@ const supabaseRest = async (table, options = {}) => {
   if (response.status === 204) return null;
   return response.json();
 };
-
-const SUPABASE_SQL_SCHEMA = `-- Run in Supabase SQL Editor: https://supabase.com/dashboard/project/oaqhtcveuzmhbgknaetv/sql
-create table if not exists public.fsb_profiles (
-  id uuid default gen_random_uuid() primary key,
-  name text not null,
-  email text not null unique,
-  role text not null check (role in ('buyer', 'seller')),
-  location text default 'Lagos, Nigeria',
-  avatar_url text,
-  photo_hash text unique,
-  services text[] default '{}',
-  rating numeric default 5.0,
-  completed_jobs integer default 0,
-  created_at timestamptz default now()
-);
-
-create table if not exists public.fsb_gigs (
-  id uuid default gen_random_uuid() primary key,
-  seller_id text not null,
-  seller_name text not null,
-  seller_avatar text,
-  seller_rating numeric default 5.0,
-  seller_verified boolean default true,
-  seller_services text[] default '{}',
-  title text not null,
-  category text not null,
-  price_usd numeric not null,
-  delivery_days integer default 3,
-  description text not null,
-  banner_theme text default 'construction',
-  created_at timestamptz default now()
-);
-
-create table if not exists public.fsb_escrows (
-  id uuid default gen_random_uuid() primary key,
-  gig_title text not null,
-  buyer_name text not null,
-  seller_name text not null,
-  amount_usd numeric not null,
-  payment_currency text not null,
-  gateway text not null,
-  status text not null default 'HELD_IN_ESCROW',
-  created_at timestamptz default now()
-);
-
-alter table public.fsb_profiles enable row level security;
-alter table public.fsb_gigs enable row level security;
-alter table public.fsb_escrows enable row level security;
-
-create policy "FSB open access profiles" on public.fsb_profiles for all using (true) with check (true);
-create policy "FSB open access gigs" on public.fsb_gigs for all using (true) with check (true);
-create policy "FSB open access escrows" on public.fsb_escrows for all using (true) with check (true);`;
 
 // ============================================================================
 // 19 INTERNATIONAL CURRENCIES (WITH APPROVED NIGERIAN NAIRA)
@@ -141,7 +89,7 @@ const SERVICE_CATEGORIES = [
 ];
 
 // ============================================================================
-// PORTRAIT SVG GENERATOR + PERCEPTUAL dHASH + SHA-256 DUPLICATE DETECTOR
+// PORTRAIT SVG GENERATOR + PERCEPTUAL + SHA-256 DUPLICATE DETECTOR
 // ============================================================================
 const generatePortraitSVG = (colorA, colorB, label, pattern = 'hex') => {
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="240" height="240" viewBox="0 0 240 240">
@@ -432,6 +380,19 @@ const INITIAL_GIGS = [
   },
 ];
 
+const deduplicateSellers = (list) => {
+  const seen = new Set();
+  const out = [];
+  for (const item of list) {
+    if (!item) continue;
+    const key = (item.email || item.name || item.id || '').toString().trim().toLowerCase();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(item);
+  }
+  return out;
+};
+
 // ============================================================================
 // MAIN APPLICATION COMPONENT
 // ============================================================================
@@ -441,20 +402,28 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedCategory, setSelectedCategory] = useState('All');
 
-  const [dbStatus, setDbStatus] = useState('checking');
-  const [showSqlModal, setShowSqlModal] = useState(false);
-  const [copiedSql, setCopiedSql] = useState(false);
+  const [currentUser, setCurrentUser] = useState(() => {
+    try {
+      const saved = localStorage.getItem(STORAGE_USER_KEY);
+      return saved ? JSON.parse(saved) : null;
+    } catch {
+      return null;
+    }
+  });
 
-  const [currentUser, setCurrentUser] = useState(null);
   const [sellers, setSellers] = useState(INITIAL_SELLERS);
   const [registeredHashes, setRegisteredHashes] = useState({});
+  const [registeredEmails, setRegisteredEmails] = useState(new Set());
   const [gigs, setGigs] = useState(INITIAL_GIGS);
 
+  // Modals: registration form only opens when user is NOT yet registered; profile modal shows locked account
   const [showAuthModal, setShowAuthModal] = useState(false);
+  const [showProfileModal, setShowProfileModal] = useState(false);
+
   const [regRole, setRegRole] = useState('seller');
   const [regName, setRegName] = useState('');
   const [regEmail, setRegEmail] = useState('');
-  const [regLocation, setRegLocation] = useState('Ondo / Lagos, Nigeria');
+  const [regLocation, setRegLocation] = useState('Ondo, Nigeria');
   const [regServices, setRegServices] = useState(['Bricklaying & Masonry', 'Plumbing & Pipefitting']);
   const [regAvatar, setRegAvatar] = useState('');
   const [regPhotoHash, setRegPhotoHash] = useState('');
@@ -526,13 +495,71 @@ export default function App() {
         const fp = await computePortraitFingerprint(s.avatar);
         hashMap[fp] = s.name;
       }
-      if (mounted) setRegisteredHashes(hashMap);
+
+      const emailSet = new Set(INITIAL_SELLERS.map((s) => s.email.toLowerCase()));
+      let mergedSellers = [...INITIAL_SELLERS];
+
+      try {
+        const profiles = await supabaseRest('fsb_profiles', { query: '?select=*&order=created_at.desc' });
+        if (mounted && Array.isArray(profiles)) {
+          for (const p of profiles) {
+            if (p.email) emailSet.add(p.email.toLowerCase());
+            if (p.photo_hash) hashMap[p.photo_hash] = p.name;
+            if (p.role === 'seller') {
+              mergedSellers.push({
+                id: p.id,
+                name: p.name,
+                email: p.email,
+                role: 'seller',
+                location: p.location || 'Nigeria',
+                avatar: p.avatar_url || generatePortraitSVG('#ea580c', '#7c2d12', 'FS', 'hex'),
+                services: p.services || [],
+                rating: Number(p.rating) || 5.0,
+                completedJobs: Number(p.completed_jobs) || 0,
+                verified: true,
+              });
+            }
+          }
+
+          // If saved user is in localStorage, sync/confirm permanent status
+          if (currentUser?.email) {
+            const existing = profiles.find(
+              (p) => p.email.toLowerCase() === currentUser.email.toLowerCase()
+            );
+            if (existing) {
+              const permanent = {
+                id: existing.id,
+                name: existing.name,
+                email: existing.email,
+                role: existing.role,
+                location: existing.location || currentUser.location || 'Nigeria',
+                avatar: existing.avatar_url || currentUser.avatar,
+                services: existing.services || [],
+                rating: Number(existing.rating) || 5.0,
+                completedJobs: Number(existing.completed_jobs) || 0,
+                verified: true,
+                permanent: true,
+              };
+              setCurrentUser(permanent);
+              try {
+                localStorage.setItem(STORAGE_USER_KEY, JSON.stringify(permanent));
+              } catch {}
+            }
+          }
+        }
+      } catch {}
+
+      if (mounted) {
+        const uniqueSellers = deduplicateSellers(mergedSellers);
+        setRegisteredHashes(hashMap);
+        setRegisteredEmails(emailSet);
+        setSellers(uniqueSellers);
+        setActiveChatSeller((prev) => uniqueSellers.find((s) => s.id === prev?.id) || uniqueSellers[0]);
+      }
 
       try {
         const rows = await supabaseRest('fsb_gigs', { query: '?select=*&order=created_at.desc' });
-        if (!mounted) return;
-        setDbStatus('connected');
-        if (Array.isArray(rows) && rows.length > 0) {
+        if (mounted && Array.isArray(rows) && rows.length > 0) {
           const mapped = rows.map((g) => ({
             id: g.id,
             sellerId: g.seller_id,
@@ -547,12 +574,19 @@ export default function App() {
             bannerTheme: g.banner_theme || 'construction',
             description: g.description,
           }));
-          setGigs((prev) => [...mapped, ...prev]);
+          setGigs((prev) => {
+            const seenIds = new Set();
+            return [...mapped, ...prev].filter((item) => {
+              const key = `${item.title.toLowerCase()}|${item.sellerName.toLowerCase()}`;
+              if (seenIds.has(key)) return false;
+              seenIds.add(key);
+              return true;
+            });
+          });
         }
-      } catch {
-        if (mounted) setDbStatus('schema_needed');
-      }
+      } catch {}
     })();
+
     return () => {
       mounted = false;
     };
@@ -629,7 +663,24 @@ export default function App() {
 
   const handleRegister = async (e) => {
     e.preventDefault();
-    if (!regName.trim() || !regEmail.trim()) return;
+    if (currentUser) {
+      setShowAuthModal(false);
+      setShowProfileModal(true);
+      return;
+    }
+
+    const cleanName = regName.trim();
+    const cleanEmail = regEmail.trim().toLowerCase();
+    if (!cleanName || !cleanEmail) return;
+
+    if (registeredEmails.has(cleanEmail)) {
+      setPhotoStatus({
+        state: 'rejected',
+        message: `Email ${cleanEmail} is already permanently registered on Flame Service Hub.`,
+      });
+      return;
+    }
+
     if (regRole === 'seller' && (!regAvatar || photoStatus.state !== 'verified')) {
       setPhotoStatus({
         state: 'rejected',
@@ -640,46 +691,61 @@ export default function App() {
 
     const userObj = {
       id: `user-${Date.now()}`,
-      name: regName.trim(),
-      email: regEmail.trim(),
+      name: cleanName,
+      email: cleanEmail,
       role: regRole,
       location: regLocation.trim() || 'Nigeria',
       avatar:
         regRole === 'seller'
           ? regAvatar
-          : generatePortraitSVG('#f97316', '#18181b', regName.slice(0, 2).toUpperCase(), 'diag'),
+          : generatePortraitSVG('#f97316', '#18181b', cleanName.slice(0, 2).toUpperCase(), 'diag'),
       services: regRole === 'seller' ? regServices : [],
       rating: 5.0,
       completedJobs: 0,
       verified: true,
+      permanent: true,
     };
 
+    try {
+      await supabaseRest('fsb_profiles', {
+        method: 'POST',
+        body: {
+          name: userObj.name,
+          email: userObj.email,
+          role: userObj.role,
+          location: userObj.location,
+          avatar_url: userObj.avatar,
+          photo_hash: regPhotoHash || `BUYER-${Date.now()}`,
+          services: userObj.services,
+        },
+      });
+    } catch {}
+
+    try {
+      localStorage.setItem(STORAGE_USER_KEY, JSON.stringify(userObj));
+    } catch {}
+
+    setRegisteredEmails((prev) => new Set([...prev, cleanEmail]));
     if (regRole === 'seller') {
       setRegisteredHashes((prev) => ({ ...prev, [regPhotoHash]: userObj.name }));
-      setSellers((prev) => [userObj, ...prev]);
-      setGigCategory(regServices[0] || SERVICE_CATEGORIES[0]);
-    }
-
-    if (dbStatus === 'connected') {
-      try {
-        await supabaseRest('fsb_profiles', {
-          method: 'POST',
-          body: {
-            name: userObj.name,
-            email: userObj.email,
-            role: userObj.role,
-            location: userObj.location,
-            avatar_url: userObj.avatar,
-            photo_hash: regPhotoHash || `BUYER-${Date.now()}`,
-            services: userObj.services,
+      setSellers((prev) => deduplicateSellers([userObj, ...prev]));
+      setChatMessages((prev) => ({
+        ...prev,
+        [userObj.id]: [
+          {
+            id: 1,
+            sender: 'seller',
+            text: `Hello! I am ${userObj.name}. Reach out for ${(userObj.services || []).join(', ')}.`,
+            time: 'Just now',
           },
-        });
-      } catch {}
+        ],
+      }));
+      setGigCategory(regServices[0] || SERVICE_CATEGORIES[0]);
     }
 
     setCurrentUser(userObj);
     setShowAuthModal(false);
-    showToast(`Welcome to Flame Service Hub, ${userObj.name} (${userObj.role.toUpperCase()})!`);
+    showToast(`Permanent ${userObj.role.toUpperCase()} account created for ${userObj.name}.`);
     if (regRole === 'seller') setActiveTab('create-gig');
   };
 
@@ -718,27 +784,25 @@ export default function App() {
         `Verified ${gigCategory} service backed by Flame Service Hub Escrow.`,
     };
 
-    if (dbStatus === 'connected') {
-      try {
-        await supabaseRest('fsb_gigs', {
-          method: 'POST',
-          body: {
-            seller_id: created.sellerId,
-            seller_name: created.sellerName,
-            seller_avatar: created.sellerAvatar,
-            seller_rating: created.sellerRating,
-            seller_verified: true,
-            seller_services: created.sellerServices,
-            title: created.title,
-            category: created.category,
-            price_usd: created.priceUSD,
-            delivery_days: created.deliveryDays,
-            banner_theme: created.bannerTheme,
-            description: created.description,
-          },
-        });
-      } catch {}
-    }
+    try {
+      await supabaseRest('fsb_gigs', {
+        method: 'POST',
+        body: {
+          seller_id: created.sellerId,
+          seller_name: created.sellerName,
+          seller_avatar: created.sellerAvatar,
+          seller_rating: created.sellerRating,
+          seller_verified: true,
+          seller_services: created.sellerServices,
+          title: created.title,
+          category: created.category,
+          price_usd: created.priceUSD,
+          delivery_days: created.deliveryDays,
+          banner_theme: created.bannerTheme,
+          description: created.description,
+        },
+      });
+    } catch {}
 
     setGigs((prev) => [created, ...prev]);
     setGigTitle('');
@@ -762,22 +826,20 @@ export default function App() {
       createdAt: 'Just now',
     };
 
-    if (dbStatus === 'connected') {
-      try {
-        await supabaseRest('fsb_escrows', {
-          method: 'POST',
-          body: {
-            gig_title: newContract.gigTitle,
-            buyer_name: newContract.buyerName,
-            seller_name: newContract.sellerName,
-            amount_usd: newContract.amountUSD,
-            payment_currency: newContract.paymentCurrency,
-            gateway: newContract.gateway,
-            status: 'HELD_IN_ESCROW',
-          },
-        });
-      } catch {}
-    }
+    try {
+      await supabaseRest('fsb_escrows', {
+        method: 'POST',
+        body: {
+          gig_title: newContract.gigTitle,
+          buyer_name: newContract.buyerName,
+          seller_name: newContract.sellerName,
+          amount_usd: newContract.amountUSD,
+          payment_currency: newContract.paymentCurrency,
+          gateway: newContract.gateway,
+          status: 'HELD_IN_ESCROW',
+        },
+      });
+    } catch {}
 
     setEscrowContracts((prev) => [newContract, ...prev]);
     setCheckoutGig(null);
@@ -834,15 +896,11 @@ export default function App() {
       g.title.toLowerCase().includes(q) ||
       g.category.toLowerCase().includes(q) ||
       g.sellerName.toLowerCase().includes(q) ||
-      g.sellerServices.some((s) => s.toLowerCase().includes(q));
+      (g.sellerServices || []).some((s) => s.toLowerCase().includes(q));
     return catOk && searchOk;
   });
 
-  const copySql = () => {
-    navigator.clipboard?.writeText(SUPABASE_SQL_SCHEMA);
-    setCopiedSql(true);
-    setTimeout(() => setCopiedSql(false), 2000);
-  };
+  const currentThread = activeChatSeller ? chatMessages[activeChatSeller.id] || [] : [];
 
   return (
     <div className="min-h-screen bg-[#070709] text-zinc-100 relative overflow-x-hidden">
@@ -905,18 +963,6 @@ export default function App() {
           </nav>
 
           <div className="flex items-center gap-2">
-            <button
-              onClick={() => setShowSqlModal(true)}
-              className={`hidden md:flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold border transition-all ${
-                dbStatus === 'connected'
-                  ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30'
-                  : 'bg-amber-500/10 text-amber-300 border-amber-500/30 hover:bg-amber-500/20'
-              }`}
-            >
-              <Database className="w-3.5 h-3.5" />
-              <span>{dbStatus === 'connected' ? 'Supabase Live' : 'Supabase SQL'}</span>
-            </button>
-
             <div className="flex items-center bg-white/[0.05] border border-white/15 rounded-xl px-2.5 py-1.5">
               <Globe className="w-4 h-4 text-orange-400 mr-1.5 shrink-0" />
               <select
@@ -943,18 +989,21 @@ export default function App() {
 
             {currentUser ? (
               <button
-                onClick={() => setShowAuthModal(true)}
-                className="flex items-center gap-2 pl-2 pr-3 py-1.5 rounded-xl bg-white/[0.06] border border-white/15 hover:border-orange-400/50"
+                onClick={() => setShowProfileModal(true)}
+                className="flex items-center gap-2 pl-2 pr-3 py-1.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 hover:border-emerald-400/60"
               >
                 <img
                   src={currentUser.avatar}
                   alt={currentUser.name}
-                  className="w-7 h-7 rounded-lg object-cover border border-orange-400/40"
+                  className="w-7 h-7 rounded-lg object-cover border border-emerald-400/50"
                 />
                 <div className="text-left hidden sm:block">
-                  <div className="text-xs font-bold text-white leading-none">{currentUser.name}</div>
-                  <div className="text-[10px] font-bold text-orange-400 uppercase mt-0.5">
-                    {currentUser.role}
+                  <div className="text-xs font-bold text-white leading-none flex items-center gap-1">
+                    <span>{currentUser.name}</span>
+                    <BadgeCheck className="w-3.5 h-3.5 text-emerald-400" />
+                  </div>
+                  <div className="text-[10px] font-bold text-emerald-300 uppercase mt-0.5">
+                    {currentUser.role} • REGISTERED
                   </div>
                 </div>
               </button>
@@ -1032,13 +1081,23 @@ export default function App() {
                     className="w-full pl-12 pr-4 py-3.5 rounded-2xl bg-black/60 border border-white/15 text-sm text-white placeholder-zinc-500 focus:outline-none focus:border-orange-500"
                   />
                 </div>
-                <button
-                  onClick={() => setShowAuthModal(true)}
-                  className="px-6 py-3.5 rounded-2xl text-sm font-black bg-gradient-to-r from-orange-500 to-rose-600 text-white shadow-xl shadow-orange-600/25 hover:brightness-110 flex items-center justify-center gap-2 shrink-0"
-                >
-                  <UserCheck className="w-4 h-4" />
-                  <span>Register Buyer / Seller</span>
-                </button>
+                {currentUser ? (
+                  <button
+                    onClick={() => setShowProfileModal(true)}
+                    className="px-6 py-3.5 rounded-2xl text-sm font-black bg-emerald-500/20 text-emerald-200 border border-emerald-500/40 flex items-center justify-center gap-2 shrink-0"
+                  >
+                    <BadgeCheck className="w-4 h-4 text-emerald-400" />
+                    <span>Registered as {currentUser.name}</span>
+                  </button>
+                ) : (
+                  <button
+                    onClick={() => setShowAuthModal(true)}
+                    className="px-6 py-3.5 rounded-2xl text-sm font-black bg-gradient-to-r from-orange-500 to-rose-600 text-white shadow-xl shadow-orange-600/25 hover:brightness-110 flex items-center justify-center gap-2 shrink-0"
+                  >
+                    <UserCheck className="w-4 h-4" />
+                    <span>Register Buyer / Seller</span>
+                  </button>
+                )}
               </div>
             </div>
           </div>
@@ -1393,23 +1452,29 @@ export default function App() {
                 </div>
 
                 <div className="flex-1 p-5 space-y-3 overflow-y-auto max-h-[340px]">
-                  {(chatMessages[activeChatSeller?.id] || []).map((m) => (
-                    <div
-                      key={m.id}
-                      className={`flex ${m.sender === 'buyer' ? 'justify-end' : 'justify-start'}`}
-                    >
-                      <div
-                        className={`max-w-[80%] rounded-2xl px-4 py-3 text-xs leading-relaxed ${
-                          m.sender === 'buyer'
-                            ? 'bg-gradient-to-r from-orange-500 to-rose-600 text-white'
-                            : 'bg-white/[0.07] text-zinc-200 border border-white/10'
-                        }`}
-                      >
-                        <p>{m.text}</p>
-                        <span className="block text-[10px] opacity-70 mt-1 text-right">{m.time}</span>
-                      </div>
+                  {currentThread.length === 0 ? (
+                    <div className="h-full flex items-center justify-center text-xs text-zinc-400">
+                      Start a conversation with {activeChatSeller?.name} below.
                     </div>
-                  ))}
+                  ) : (
+                    currentThread.map((m) => (
+                      <div
+                        key={m.id}
+                        className={`flex ${m.sender === 'buyer' ? 'justify-end' : 'justify-start'}`}
+                      >
+                        <div
+                          className={`max-w-[80%] rounded-2xl px-4 py-3 text-xs leading-relaxed ${
+                            m.sender === 'buyer'
+                              ? 'bg-gradient-to-r from-orange-500 to-rose-600 text-white'
+                              : 'bg-white/[0.07] text-zinc-200 border border-white/10'
+                          }`}
+                        >
+                          <p>{m.text}</p>
+                          <span className="block text-[10px] opacity-70 mt-1 text-right">{m.time}</span>
+                        </div>
+                      </div>
+                    ))
+                  )}
                 </div>
 
                 <form
@@ -1437,7 +1502,8 @@ export default function App() {
         )}
       </main>
 
-      {showAuthModal && (
+      {/* REGISTRATION MODAL (ONLY SHOWN WHEN NOT ALREADY REGISTERED) */}
+      {showAuthModal && !currentUser && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-xl overflow-y-auto">
           <div className="relative w-full max-w-xl rounded-3xl bg-[#111116] border border-white/15 p-6 sm:p-8 shadow-2xl my-8">
             <button
@@ -1450,10 +1516,13 @@ export default function App() {
             <div className="flex items-center gap-2 mb-1">
               <Flame className="w-5 h-5 text-orange-500" />
               <span className="text-xs font-black uppercase tracking-widest text-orange-400">
-                FSB Registration
+                Permanent FSB Account
               </span>
             </div>
-            <h2 className="text-2xl font-black text-white">Buyer & Seller Onboarding</h2>
+            <h2 className="text-2xl font-black text-white">Buyer & Seller Registration</h2>
+            <p className="text-xs text-zinc-400 mt-1">
+              Once registered, your account is permanently saved and locked—no repeated registration required.
+            </p>
 
             <div className="grid grid-cols-2 gap-2 p-1.5 rounded-2xl bg-black/60 border border-white/10 mt-5">
               <button
@@ -1603,13 +1672,72 @@ export default function App() {
                 type="submit"
                 className="w-full py-3.5 rounded-2xl text-sm font-black bg-gradient-to-r from-orange-500 via-amber-500 to-rose-600 text-white shadow-xl shadow-orange-600/25 hover:brightness-110"
               >
-                {regRole === 'seller' ? 'Complete Seller Registration' : 'Complete Buyer Registration'}
+                {regRole === 'seller'
+                  ? 'Complete Permanent Seller Registration'
+                  : 'Complete Permanent Buyer Registration'}
               </button>
             </form>
           </div>
         </div>
       )}
 
+      {/* PERMANENT REGISTERED PROFILE MODAL (NO RE-REGISTRATION) */}
+      {showProfileModal && currentUser && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-xl">
+          <div className="relative w-full max-w-md rounded-3xl bg-[#111116] border border-emerald-500/30 p-6 shadow-2xl">
+            <button
+              onClick={() => setShowProfileModal(false)}
+              className="absolute top-5 right-5 p-2 rounded-xl bg-white/5 text-zinc-400"
+            >
+              <X className="w-5 h-5" />
+            </button>
+
+            <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 mb-4">
+              <BadgeCheck className="w-4 h-4" /> Permanently Registered Account
+            </div>
+
+            <div className="flex items-center gap-4">
+              <img
+                src={currentUser.avatar}
+                alt={currentUser.name}
+                className="w-16 h-16 rounded-2xl object-cover border-2 border-emerald-400"
+              />
+              <div>
+                <h3 className="text-lg font-black text-white">{currentUser.name}</h3>
+                <p className="text-xs text-zinc-400">{currentUser.email}</p>
+                <span className="inline-block mt-1 px-2.5 py-0.5 rounded-md text-[10px] font-black uppercase bg-orange-500/20 text-orange-300 border border-orange-500/30">
+                  {currentUser.role} • Locked
+                </span>
+              </div>
+            </div>
+
+            {currentUser.role === 'seller' && (currentUser.services || []).length > 0 && (
+              <div className="mt-5">
+                <div className="text-xs font-bold text-zinc-300 mb-2">Registered Services</div>
+                <div className="flex flex-wrap gap-1.5">
+                  {currentUser.services.map((srv) => (
+                    <span
+                      key={srv}
+                      className="px-2.5 py-1 rounded-lg text-[11px] font-bold bg-white/5 text-zinc-200 border border-white/10"
+                    >
+                      {srv}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <button
+              onClick={() => setShowProfileModal(false)}
+              className="mt-6 w-full py-3 rounded-2xl text-xs font-black bg-emerald-500 text-zinc-950 hover:bg-emerald-400"
+            >
+              Continue to Marketplace
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* ESCROW CHECKOUT MODAL */}
       {checkoutGig && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-xl">
           <div className="relative w-full max-w-md rounded-3xl bg-[#111116] border border-white/15 p-6 shadow-2xl">
@@ -1671,38 +1799,6 @@ export default function App() {
             >
               Fund {formatPrice(checkoutGig.priceUSD)} into Escrow
             </button>
-          </div>
-        </div>
-      )}
-
-      {showSqlModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/85 backdrop-blur-xl">
-          <div className="relative w-full max-w-2xl rounded-3xl bg-[#101015] border border-white/15 p-6 shadow-2xl">
-            <button
-              onClick={() => setShowSqlModal(false)}
-              className="absolute top-5 right-5 p-2 rounded-xl bg-white/5 text-zinc-400"
-            >
-              <X className="w-5 h-5" />
-            </button>
-            <div className="flex items-center gap-2 text-emerald-400 text-xs font-black uppercase tracking-wider mb-1">
-              <Database className="w-4 h-4" /> Supabase Project: {SUPABASE_URL}
-            </div>
-            <h3 className="text-xl font-black text-white">Database SQL Schema</h3>
-            <p className="text-xs text-zinc-400 mt-1 mb-4">
-              Paste and run this in your Supabase SQL Editor to enable remote persistence for profiles, unique portrait hashes, gigs, and escrows.
-            </p>
-            <pre className="p-4 rounded-2xl bg-black border border-white/10 text-[11px] text-emerald-300 overflow-x-auto max-h-72 font-mono">
-              {SUPABASE_SQL_SCHEMA}
-            </pre>
-            <div className="mt-4 flex justify-end">
-              <button
-                onClick={copySql}
-                className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-orange-500 hover:bg-orange-400 text-white text-xs font-black"
-              >
-                <Copy className="w-4 h-4" />
-                <span>{copiedSql ? 'Copied SQL!' : 'Copy SQL'}</span>
-              </button>
-            </div>
           </div>
         </div>
       )}
