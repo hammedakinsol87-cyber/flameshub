@@ -21,37 +21,57 @@ import {
   Compass,
   FileCheck2,
   BadgeCheck,
+  LogIn,
+  LogOut,
+  MapPin,
 } from 'lucide-react';
 
 // ============================================================================
-// SUPABASE CONFIGURATION (BACKGROUND PERSISTENCE ONLY — NO HEADER BADGE)
+// SUPABASE AUTH + REST CLIENT (https://oaqhtcveuzmhbgknaetv.supabase.co)
 // ============================================================================
 const SUPABASE_URL = 'https://oaqhtcveuzmhbgknaetv.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_QR4hlRHEKLvjXhnZxa_VaA_Uqz2nisO';
-const STORAGE_USER_KEY = 'fsb_permanent_user_v1';
+const AUTH_SESSION_KEY = 'fsb_supabase_auth_session_v1';
+
+const authHeaders = (accessToken) => ({
+  apikey: SUPABASE_ANON_KEY,
+  Authorization: `Bearer ${accessToken || SUPABASE_ANON_KEY}`,
+  'Content-Type': 'application/json',
+});
+
+const supabaseAuthRequest = async (path, body) => {
+  const res = await fetch(`${SUPABASE_URL}/auth/v1/${path}`, {
+    method: 'POST',
+    headers: authHeaders(),
+    body: JSON.stringify(body),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.msg || data.error_description || data.message || `Auth error ${res.status}`);
+  }
+  return data;
+};
 
 const supabaseRest = async (table, options = {}) => {
-  const { method = 'GET', query = '', body = null, prefer = 'return=representation' } = options;
-  const response = await fetch(`${SUPABASE_URL}/rest/v1/${table}${query}`, {
+  const { method = 'GET', query = '', body = null, accessToken = null } = options;
+  const res = await fetch(`${SUPABASE_URL}/rest/v1/${table}${query}`, {
     method,
     headers: {
-      apikey: SUPABASE_ANON_KEY,
-      Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
-      'Content-Type': 'application/json',
-      Prefer: prefer,
+      ...authHeaders(accessToken),
+      Prefer: 'return=representation',
     },
     body: body ? JSON.stringify(body) : undefined,
   });
-  if (!response.ok) {
-    const errText = await response.text();
-    throw new Error(`Supabase ${response.status}: ${errText}`);
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`Supabase ${res.status}: ${errText}`);
   }
-  if (response.status === 204) return null;
-  return response.json();
+  if (res.status === 204) return null;
+  return res.json();
 };
 
 // ============================================================================
-// 19 INTERNATIONAL CURRENCIES (WITH APPROVED NIGERIAN NAIRA)
+// 19 INTERNATIONAL CURRENCIES (NGN APPROVED)
 // ============================================================================
 const CURRENCIES = [
   { code: 'NGN', symbol: '₦', name: 'Nigerian Naira', rate: 1580.0, flag: '🇳🇬', approved: true },
@@ -89,7 +109,7 @@ const SERVICE_CATEGORIES = [
 ];
 
 // ============================================================================
-// PORTRAIT SVG GENERATOR + PERCEPTUAL + SHA-256 DUPLICATE DETECTOR
+// PORTRAIT GENERATOR + DUPLICATE FINGERPRINT DETECTOR
 // ============================================================================
 const generatePortraitSVG = (colorA, colorB, label, pattern = 'hex') => {
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="240" height="240" viewBox="0 0 240 240">
@@ -163,7 +183,7 @@ const computePortraitFingerprint = async (dataUrl) => {
 };
 
 // ============================================================================
-// CUSTOM SVG GIG BANNERS
+// GIG BANNER
 // ============================================================================
 const GigArtBanner = ({ theme, category }) => {
   const palette = {
@@ -280,7 +300,7 @@ const GigArtBanner = ({ theme, category }) => {
 };
 
 // ============================================================================
-// INITIAL SEED SELLERS & MULTI-SERVICE GIGS
+// SEED SELLERS & GIGS
 // ============================================================================
 const INITIAL_SELLERS = [
   {
@@ -393,42 +413,48 @@ const deduplicateSellers = (list) => {
   return out;
 };
 
-// ============================================================================
-// MAIN APPLICATION COMPONENT
-// ============================================================================
 export default function App() {
   const [activeTab, setActiveTab] = useState('marketplace');
   const [selectedCurrency, setSelectedCurrency] = useState(CURRENCIES[0]);
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedCategory, setSelectedCategory] = useState('All');
 
-  const [currentUser, setCurrentUser] = useState(() => {
+  // Supabase Auth session + profile
+  const [authSession, setAuthSession] = useState(() => {
     try {
-      const saved = localStorage.getItem(STORAGE_USER_KEY);
-      return saved ? JSON.parse(saved) : null;
+      const raw = localStorage.getItem(AUTH_SESSION_KEY);
+      return raw ? JSON.parse(raw) : null;
     } catch {
       return null;
     }
   });
+  const [currentUser, setCurrentUser] = useState(null);
 
   const [sellers, setSellers] = useState(INITIAL_SELLERS);
   const [registeredHashes, setRegisteredHashes] = useState({});
-  const [registeredEmails, setRegisteredEmails] = useState(new Set());
   const [gigs, setGigs] = useState(INITIAL_GIGS);
 
-  // Modals: registration form only opens when user is NOT yet registered; profile modal shows locked account
-  const [showAuthModal, setShowAuthModal] = useState(false);
-  const [showProfileModal, setShowProfileModal] = useState(false);
+  // Auth modal mode: 'register' | 'login' | null; Profile viewer modal: any user object | null
+  const [authModalMode, setAuthModalMode] = useState(null);
+  const [viewedProfile, setViewedProfile] = useState(null);
+  const [authError, setAuthError] = useState('');
+  const [authBusy, setAuthBusy] = useState(false);
 
+  // Registration & Login fields
   const [regRole, setRegRole] = useState('seller');
   const [regName, setRegName] = useState('');
   const [regEmail, setRegEmail] = useState('');
+  const [regPassword, setRegPassword] = useState('');
   const [regLocation, setRegLocation] = useState('Ondo, Nigeria');
   const [regServices, setRegServices] = useState(['Bricklaying & Masonry', 'Plumbing & Pipefitting']);
   const [regAvatar, setRegAvatar] = useState('');
   const [regPhotoHash, setRegPhotoHash] = useState('');
   const [photoStatus, setPhotoStatus] = useState({ state: 'idle', message: '' });
 
+  const [loginEmail, setLoginEmail] = useState('');
+  const [loginPassword, setLoginPassword] = useState('');
+
+  // Gig builder
   const [gigTitle, setGigTitle] = useState('');
   const [gigCategory, setGigCategory] = useState(SERVICE_CATEGORIES[0]);
   const [gigPriceLocal, setGigPriceLocal] = useState('');
@@ -437,6 +463,7 @@ export default function App() {
   const [gigBannerTheme, setGigBannerTheme] = useState('construction');
   const [toastMessage, setToastMessage] = useState('');
 
+  // Escrow
   const [checkoutGig, setCheckoutGig] = useState(null);
   const [paymentGateway, setPaymentGateway] = useState('Paystack / Flutterwave (Naira ₦ Approved)');
   const [escrowContracts, setEscrowContracts] = useState([
@@ -453,6 +480,7 @@ export default function App() {
     },
   ]);
 
+  // Direct Messaging
   const [activeChatSeller, setActiveChatSeller] = useState(INITIAL_SELLERS[0]);
   const [chatMessages, setChatMessages] = useState({
     'seller-1': [
@@ -487,6 +515,55 @@ export default function App() {
     setTimeout(() => setToastMessage(''), 3500);
   };
 
+  const persistSession = (sessionData) => {
+    setAuthSession(sessionData);
+    try {
+      if (sessionData) {
+        localStorage.setItem(AUTH_SESSION_KEY, JSON.stringify(sessionData));
+      } else {
+        localStorage.removeItem(AUTH_SESSION_KEY);
+      }
+    } catch {}
+  };
+
+  const hydrateUserFromSupabase = async (sessionData) => {
+    const authUser = sessionData?.user;
+    if (!authUser) return null;
+
+    const meta = authUser.user_metadata || {};
+    let profileRow = null;
+    try {
+      const rows = await supabaseRest('fsb_profiles', {
+        query: `?email=eq.${encodeURIComponent(authUser.email)}&limit=1`,
+        accessToken: sessionData.access_token,
+      });
+      if (Array.isArray(rows) && rows.length > 0) profileRow = rows[0];
+    } catch {}
+
+    const role = profileRow?.role || meta.role || 'buyer';
+    const name = profileRow?.name || meta.name || authUser.email.split('@')[0];
+    const avatar =
+      profileRow?.avatar_url ||
+      meta.avatar_url ||
+      generatePortraitSVG('#f97316', '#18181b', name.slice(0, 2).toUpperCase(), 'diag');
+
+    const hydrated = {
+      id: profileRow?.id || authUser.id,
+      authId: authUser.id,
+      name,
+      email: authUser.email,
+      role,
+      location: profileRow?.location || meta.location || 'Ondo, Nigeria',
+      avatar,
+      services: profileRow?.services || meta.services || [],
+      rating: Number(profileRow?.rating) || 5.0,
+      completedJobs: Number(profileRow?.completed_jobs) || 0,
+      verified: true,
+    };
+    setCurrentUser(hydrated);
+    return hydrated;
+  };
+
   useEffect(() => {
     let mounted = true;
     (async () => {
@@ -496,14 +573,14 @@ export default function App() {
         hashMap[fp] = s.name;
       }
 
-      const emailSet = new Set(INITIAL_SELLERS.map((s) => s.email.toLowerCase()));
       let mergedSellers = [...INITIAL_SELLERS];
-
       try {
-        const profiles = await supabaseRest('fsb_profiles', { query: '?select=*&order=created_at.desc' });
+        const profiles = await supabaseRest('fsb_profiles', {
+          query: '?select=*&order=created_at.desc',
+          accessToken: authSession?.access_token,
+        });
         if (mounted && Array.isArray(profiles)) {
           for (const p of profiles) {
-            if (p.email) emailSet.add(p.email.toLowerCase());
             if (p.photo_hash) hashMap[p.photo_hash] = p.name;
             if (p.role === 'seller') {
               mergedSellers.push({
@@ -520,45 +597,25 @@ export default function App() {
               });
             }
           }
-
-          // If saved user is in localStorage, sync/confirm permanent status
-          if (currentUser?.email) {
-            const existing = profiles.find(
-              (p) => p.email.toLowerCase() === currentUser.email.toLowerCase()
-            );
-            if (existing) {
-              const permanent = {
-                id: existing.id,
-                name: existing.name,
-                email: existing.email,
-                role: existing.role,
-                location: existing.location || currentUser.location || 'Nigeria',
-                avatar: existing.avatar_url || currentUser.avatar,
-                services: existing.services || [],
-                rating: Number(existing.rating) || 5.0,
-                completedJobs: Number(existing.completed_jobs) || 0,
-                verified: true,
-                permanent: true,
-              };
-              setCurrentUser(permanent);
-              try {
-                localStorage.setItem(STORAGE_USER_KEY, JSON.stringify(permanent));
-              } catch {}
-            }
-          }
         }
       } catch {}
 
       if (mounted) {
         const uniqueSellers = deduplicateSellers(mergedSellers);
         setRegisteredHashes(hashMap);
-        setRegisteredEmails(emailSet);
         setSellers(uniqueSellers);
         setActiveChatSeller((prev) => uniqueSellers.find((s) => s.id === prev?.id) || uniqueSellers[0]);
       }
 
+      if (mounted && authSession?.user) {
+        await hydrateUserFromSupabase(authSession);
+      }
+
       try {
-        const rows = await supabaseRest('fsb_gigs', { query: '?select=*&order=created_at.desc' });
+        const rows = await supabaseRest('fsb_gigs', {
+          query: '?select=*&order=created_at.desc',
+          accessToken: authSession?.access_token,
+        });
         if (mounted && Array.isArray(rows) && rows.length > 0) {
           const mapped = rows.map((g) => ({
             id: g.id,
@@ -575,11 +632,11 @@ export default function App() {
             description: g.description,
           }));
           setGigs((prev) => {
-            const seenIds = new Set();
+            const seen = new Set();
             return [...mapped, ...prev].filter((item) => {
               const key = `${item.title.toLowerCase()}|${item.sellerName.toLowerCase()}`;
-              if (seenIds.has(key)) return false;
-              seenIds.add(key);
+              if (seen.has(key)) return false;
+              seen.add(key);
               return true;
             });
           });
@@ -661,26 +718,16 @@ export default function App() {
     );
   };
 
-  const handleRegister = async (e) => {
+  const handleRegisterSubmit = async (e) => {
     e.preventDefault();
-    if (currentUser) {
-      setShowAuthModal(false);
-      setShowProfileModal(true);
-      return;
-    }
+    setAuthError('');
 
     const cleanName = regName.trim();
     const cleanEmail = regEmail.trim().toLowerCase();
-    if (!cleanName || !cleanEmail) return;
-
-    if (registeredEmails.has(cleanEmail)) {
-      setPhotoStatus({
-        state: 'rejected',
-        message: `Email ${cleanEmail} is already permanently registered on Flame Service Hub.`,
-      });
+    if (!cleanName || !cleanEmail || regPassword.length < 6) {
+      setAuthError('Please enter your name, valid email, and a password (at least 6 characters).');
       return;
     }
-
     if (regRole === 'seller' && (!regAvatar || photoStatus.state !== 'verified')) {
       setPhotoStatus({
         state: 'rejected',
@@ -689,64 +736,110 @@ export default function App() {
       return;
     }
 
-    const userObj = {
-      id: `user-${Date.now()}`,
-      name: cleanName,
-      email: cleanEmail,
-      role: regRole,
-      location: regLocation.trim() || 'Nigeria',
-      avatar:
+    setAuthBusy(true);
+    try {
+      const avatar =
         regRole === 'seller'
           ? regAvatar
-          : generatePortraitSVG('#f97316', '#18181b', cleanName.slice(0, 2).toUpperCase(), 'diag'),
-      services: regRole === 'seller' ? regServices : [],
-      rating: 5.0,
-      completedJobs: 0,
-      verified: true,
-      permanent: true,
-    };
+          : generatePortraitSVG('#f97316', '#18181b', cleanName.slice(0, 2).toUpperCase(), 'diag');
 
-    try {
-      await supabaseRest('fsb_profiles', {
-        method: 'POST',
-        body: {
-          name: userObj.name,
-          email: userObj.email,
-          role: userObj.role,
-          location: userObj.location,
-          avatar_url: userObj.avatar,
-          photo_hash: regPhotoHash || `BUYER-${Date.now()}`,
-          services: userObj.services,
+      const signupData = await supabaseAuthRequest('signup', {
+        email: cleanEmail,
+        password: regPassword,
+        data: {
+          name: cleanName,
+          role: regRole,
+          location: regLocation.trim() || 'Ondo, Nigeria',
+          avatar_url: avatar,
+          services: regRole === 'seller' ? regServices : [],
         },
       });
-    } catch {}
 
-    try {
-      localStorage.setItem(STORAGE_USER_KEY, JSON.stringify(userObj));
-    } catch {}
+      let sessionObj = signupData.access_token ? signupData : null;
+      if (!sessionObj) {
+        const loginData = await supabaseAuthRequest('token?grant_type=password', {
+          email: cleanEmail,
+          password: regPassword,
+        });
+        sessionObj = loginData;
+      }
 
-    setRegisteredEmails((prev) => new Set([...prev, cleanEmail]));
-    if (regRole === 'seller') {
-      setRegisteredHashes((prev) => ({ ...prev, [regPhotoHash]: userObj.name }));
-      setSellers((prev) => deduplicateSellers([userObj, ...prev]));
-      setChatMessages((prev) => ({
-        ...prev,
-        [userObj.id]: [
-          {
-            id: 1,
-            sender: 'seller',
-            text: `Hello! I am ${userObj.name}. Reach out for ${(userObj.services || []).join(', ')}.`,
-            time: 'Just now',
+      persistSession(sessionObj);
+
+      try {
+        await supabaseRest('fsb_profiles', {
+          method: 'POST',
+          accessToken: sessionObj?.access_token,
+          body: {
+            name: cleanName,
+            email: cleanEmail,
+            role: regRole,
+            location: regLocation.trim() || 'Ondo, Nigeria',
+            avatar_url: avatar,
+            photo_hash: regPhotoHash || `BUYER-${Date.now()}`,
+            services: regRole === 'seller' ? regServices : [],
           },
-        ],
-      }));
-      setGigCategory(regServices[0] || SERVICE_CATEGORIES[0]);
+        });
+      } catch {}
+
+      const hydrated = await hydrateUserFromSupabase(sessionObj);
+      if (regRole === 'seller' && hydrated) {
+        setRegisteredHashes((prev) => ({ ...prev, [regPhotoHash]: hydrated.name }));
+        setSellers((prev) => deduplicateSellers([hydrated, ...prev]));
+        setGigCategory(regServices[0] || SERVICE_CATEGORIES[0]);
+      }
+
+      setAuthModalMode(null);
+      setRegPassword('');
+      showToast(`Registered & saved to Supabase Auth as ${cleanName} (${regRole.toUpperCase()}).`);
+      if (regRole === 'seller') setActiveTab('create-gig');
+    } catch (err) {
+      setAuthError(err.message || 'Registration failed.');
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleLoginSubmit = async (e) => {
+    e.preventDefault();
+    setAuthError('');
+    const cleanEmail = loginEmail.trim().toLowerCase();
+    if (!cleanEmail || !loginPassword) {
+      setAuthError('Enter both email and password.');
+      return;
     }
 
-    setCurrentUser(userObj);
-    setShowAuthModal(false);
-    showToast(`Permanent ${userObj.role.toUpperCase()} account created for ${userObj.name}.`);
-    if (regRole === 'seller') setActiveTab('create-gig');
+    setAuthBusy(true);
+    try {
+      const sessionData = await supabaseAuthRequest('token?grant_type=password', {
+        email: cleanEmail,
+        password: loginPassword,
+      });
+      persistSession(sessionData);
+      const hydrated = await hydrateUserFromSupabase(sessionData);
+      setAuthModalMode(null);
+      setLoginPassword('');
+      showToast(`Logged in as ${hydrated?.name || cleanEmail}.`);
+    } catch (err) {
+      setAuthError(err.message || 'Invalid email or password.');
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    try {
+      if (authSession?.access_token) {
+        await fetch(`${SUPABASE_URL}/auth/v1/logout`, {
+          method: 'POST',
+          headers: authHeaders(authSession.access_token),
+        });
+      }
+    } catch {}
+    persistSession(null);
+    setCurrentUser(null);
+    setViewedProfile(null);
+    showToast('Logged out.');
   };
 
   const handlePublishGig = async (e) => {
@@ -759,6 +852,8 @@ export default function App() {
         : {
             id: 'seller-guest',
             name: currentUser?.name || 'Verified FSB Seller',
+            email: currentUser?.email || 'seller@flameservicehub.com',
+            location: currentUser?.location || 'Nigeria',
             avatar: generatePortraitSVG('#ea580c', '#431407', 'FS', 'hex'),
             rating: 5.0,
             services: [gigCategory],
@@ -787,6 +882,7 @@ export default function App() {
     try {
       await supabaseRest('fsb_gigs', {
         method: 'POST',
+        accessToken: authSession?.access_token,
         body: {
           seller_id: created.sellerId,
           seller_name: created.sellerName,
@@ -829,6 +925,7 @@ export default function App() {
     try {
       await supabaseRest('fsb_escrows', {
         method: 'POST',
+        accessToken: authSession?.access_token,
         body: {
           gig_title: newContract.gigTitle,
           buyer_name: newContract.buyerName,
@@ -888,6 +985,28 @@ export default function App() {
     }, 600);
   };
 
+  const openProfileForSeller = (sellerObj) => {
+    const matched = sellers.find(
+      (s) =>
+        s.id === sellerObj.sellerId ||
+        s.id === sellerObj.id ||
+        s.name.toLowerCase() === (sellerObj.sellerName || sellerObj.name || '').toLowerCase()
+    );
+    setViewedProfile(
+      matched || {
+        id: sellerObj.sellerId || sellerObj.id,
+        name: sellerObj.sellerName || sellerObj.name,
+        email: sellerObj.email || 'Verified FSB Member',
+        role: 'seller',
+        location: sellerObj.location || 'Nigeria',
+        avatar: sellerObj.sellerAvatar || sellerObj.avatar,
+        services: sellerObj.sellerServices || sellerObj.services || [],
+        rating: sellerObj.sellerRating || sellerObj.rating || 5.0,
+        verified: true,
+      }
+    );
+  };
+
   const visibleGigs = gigs.filter((g) => {
     const catOk = selectedCategory === 'All' || g.category === selectedCategory;
     const q = searchQuery.trim().toLowerCase();
@@ -910,6 +1029,7 @@ export default function App() {
         <div className="absolute bottom-0 left-1/3 w-[460px] h-[340px] rounded-full bg-amber-500/10 blur-[150px]" />
       </div>
 
+      {/* HEADER */}
       <header className="sticky top-0 z-40 border-b border-white/10 bg-[#070709]/85 backdrop-blur-2xl">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 h-20 flex items-center justify-between gap-3">
           <div
@@ -988,33 +1108,62 @@ export default function App() {
             </div>
 
             {currentUser ? (
-              <button
-                onClick={() => setShowProfileModal(true)}
-                className="flex items-center gap-2 pl-2 pr-3 py-1.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 hover:border-emerald-400/60"
-              >
-                <img
-                  src={currentUser.avatar}
-                  alt={currentUser.name}
-                  className="w-7 h-7 rounded-lg object-cover border border-emerald-400/50"
-                />
-                <div className="text-left hidden sm:block">
-                  <div className="text-xs font-bold text-white leading-none flex items-center gap-1">
-                    <span>{currentUser.name}</span>
-                    <BadgeCheck className="w-3.5 h-3.5 text-emerald-400" />
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setViewedProfile(currentUser)}
+                  className="flex items-center gap-2 pl-2 pr-3 py-1.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 hover:border-emerald-400/60"
+                >
+                  <img
+                    src={currentUser.avatar}
+                    alt={currentUser.name}
+                    className="w-7 h-7 rounded-lg object-cover border border-emerald-400/50"
+                  />
+                  <div className="text-left hidden sm:block">
+                    <div className="text-xs font-bold text-white leading-none flex items-center gap-1">
+                      <span>{currentUser.name}</span>
+                      <BadgeCheck className="w-3.5 h-3.5 text-emerald-400" />
+                    </div>
+                    <div className="text-[10px] font-bold text-emerald-300 uppercase mt-0.5">
+                      {currentUser.role} • VIEW PROFILE
+                    </div>
                   </div>
-                  <div className="text-[10px] font-bold text-emerald-300 uppercase mt-0.5">
-                    {currentUser.role} • REGISTERED
-                  </div>
-                </div>
-              </button>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleLogout}
+                  title="Logout"
+                  className="px-3 py-2 rounded-xl text-xs font-bold bg-white/[0.06] hover:bg-rose-500/20 text-zinc-200 hover:text-rose-200 border border-white/10 hover:border-rose-500/40 flex items-center gap-1.5"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Logout</span>
+                </button>
+              </div>
             ) : (
-              <button
-                onClick={() => setShowAuthModal(true)}
-                className="flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-black bg-gradient-to-r from-orange-500 via-amber-500 to-rose-600 text-white shadow-lg shadow-orange-600/30 hover:brightness-110"
-              >
-                <UserCheck className="w-4 h-4" />
-                <span>Register</span>
-              </button>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthError('');
+                    setAuthModalMode('login');
+                  }}
+                  className="px-3.5 py-2.5 rounded-xl text-xs font-bold bg-white/[0.06] hover:bg-white/[0.12] text-white border border-white/15 flex items-center gap-1.5"
+                >
+                  <LogIn className="w-3.5 h-3.5 text-orange-400" />
+                  <span>Login</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthError('');
+                    setAuthModalMode('register');
+                  }}
+                  className="flex items-center gap-1.5 px-4 py-2.5 rounded-xl text-xs font-black bg-gradient-to-r from-orange-500 via-amber-500 to-rose-600 text-white shadow-lg shadow-orange-600/30 hover:brightness-110"
+                >
+                  <UserCheck className="w-4 h-4" />
+                  <span>Register</span>
+                </button>
+              </div>
             )}
           </div>
         </div>
@@ -1043,6 +1192,7 @@ export default function App() {
         </div>
       </header>
 
+      {/* HERO */}
       {activeTab === 'marketplace' && (
         <section className="relative z-10 max-w-7xl mx-auto px-4 sm:px-6 pt-10 pb-8">
           <div className="relative rounded-3xl overflow-hidden border border-white/10 bg-gradient-to-br from-[#141118] via-[#170e0b] to-[#0a0a0d] p-6 sm:p-10 shadow-2xl">
@@ -1083,20 +1233,38 @@ export default function App() {
                 </div>
                 {currentUser ? (
                   <button
-                    onClick={() => setShowProfileModal(true)}
+                    type="button"
+                    onClick={() => setViewedProfile(currentUser)}
                     className="px-6 py-3.5 rounded-2xl text-sm font-black bg-emerald-500/20 text-emerald-200 border border-emerald-500/40 flex items-center justify-center gap-2 shrink-0"
                   >
                     <BadgeCheck className="w-4 h-4 text-emerald-400" />
-                    <span>Registered as {currentUser.name}</span>
+                    <span>View My Profile ({currentUser.name})</span>
                   </button>
                 ) : (
-                  <button
-                    onClick={() => setShowAuthModal(true)}
-                    className="px-6 py-3.5 rounded-2xl text-sm font-black bg-gradient-to-r from-orange-500 to-rose-600 text-white shadow-xl shadow-orange-600/25 hover:brightness-110 flex items-center justify-center gap-2 shrink-0"
-                  >
-                    <UserCheck className="w-4 h-4" />
-                    <span>Register Buyer / Seller</span>
-                  </button>
+                  <div className="flex gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAuthError('');
+                        setAuthModalMode('login');
+                      }}
+                      className="px-5 py-3.5 rounded-2xl text-sm font-bold bg-white/[0.08] hover:bg-white/[0.14] text-white border border-white/15 flex items-center justify-center gap-2"
+                    >
+                      <LogIn className="w-4 h-4 text-orange-400" />
+                      <span>Login</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAuthError('');
+                        setAuthModalMode('register');
+                      }}
+                      className="px-6 py-3.5 rounded-2xl text-sm font-black bg-gradient-to-r from-orange-500 to-rose-600 text-white shadow-xl shadow-orange-600/25 hover:brightness-110 flex items-center justify-center gap-2"
+                    >
+                      <UserCheck className="w-4 h-4" />
+                      <span>Register</span>
+                    </button>
+                  </div>
                 )}
               </div>
             </div>
@@ -1120,6 +1288,7 @@ export default function App() {
         </section>
       )}
 
+      {/* MAIN */}
       <main className="relative z-10 max-w-7xl mx-auto px-4 sm:px-6 pb-20">
         {toastMessage && (
           <div className="mb-6 p-4 rounded-2xl bg-emerald-500/15 border border-emerald-500/40 flex items-center justify-between text-emerald-200 text-sm font-bold">
@@ -1143,24 +1312,30 @@ export default function App() {
                 <div>
                   <GigArtBanner theme={gig.bannerTheme} category={gig.category} />
                   <div className="p-5">
-                    <div className="flex items-center gap-2.5 mb-3">
+                    <button
+                      type="button"
+                      onClick={() => openProfileForSeller(gig)}
+                      className="flex items-center gap-2.5 mb-3 text-left group/seller"
+                    >
                       <img
                         src={gig.sellerAvatar}
                         alt={gig.sellerName}
-                        className="w-10 h-10 rounded-xl object-cover border border-orange-500/40"
+                        className="w-10 h-10 rounded-xl object-cover border border-orange-500/40 group-hover/seller:border-orange-400"
                       />
                       <div>
                         <div className="flex items-center gap-1.5">
-                          <span className="text-xs font-extrabold text-white">{gig.sellerName}</span>
+                          <span className="text-xs font-extrabold text-white group-hover/seller:text-orange-300 underline-offset-2 group-hover/seller:underline">
+                            {gig.sellerName}
+                          </span>
                           <CheckCircle2 className="w-3.5 h-3.5 text-sky-400" />
                         </div>
                         <div className="flex items-center gap-1 text-[11px] text-amber-400 font-bold">
                           <Star className="w-3 h-3 fill-amber-400" />
                           <span>{Number(gig.sellerRating).toFixed(1)}</span>
-                          <span className="text-zinc-500 font-normal">• Portrait Verified</span>
+                          <span className="text-zinc-500 font-normal">• Click for Profile</span>
                         </div>
                       </div>
-                    </div>
+                    </button>
 
                     <div className="flex flex-wrap gap-1.5 mb-3">
                       {(gig.sellerServices || []).map((srv) => (
@@ -1433,19 +1608,25 @@ export default function App() {
 
               <div className="md:col-span-2 flex flex-col justify-between">
                 <div className="p-4 border-b border-white/10 flex items-center justify-between bg-white/[0.02]">
-                  <div className="flex items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={() => activeChatSeller && openProfileForSeller(activeChatSeller)}
+                    className="flex items-center gap-3 text-left group"
+                  >
                     <img
                       src={activeChatSeller?.avatar}
                       alt={activeChatSeller?.name}
                       className="w-10 h-10 rounded-xl object-cover"
                     />
                     <div>
-                      <div className="text-sm font-black text-white">{activeChatSeller?.name}</div>
+                      <div className="text-sm font-black text-white group-hover:text-orange-300 underline-offset-2 group-hover:underline">
+                        {activeChatSeller?.name}
+                      </div>
                       <div className="text-[11px] text-orange-300">
                         {(activeChatSeller?.services || []).join(' | ')}
                       </div>
                     </div>
-                  </div>
+                  </button>
                   <span className="text-[11px] font-bold px-2.5 py-1 rounded-lg bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
                     Direct Escrow Chat
                   </span>
@@ -1502,12 +1683,12 @@ export default function App() {
         )}
       </main>
 
-      {/* REGISTRATION MODAL (ONLY SHOWN WHEN NOT ALREADY REGISTERED) */}
-      {showAuthModal && !currentUser && (
+      {/* LOGIN & REGISTRATION MODAL (SUPABASE AUTH) */}
+      {authModalMode && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-xl overflow-y-auto">
           <div className="relative w-full max-w-xl rounded-3xl bg-[#111116] border border-white/15 p-6 sm:p-8 shadow-2xl my-8">
             <button
-              onClick={() => setShowAuthModal(false)}
+              onClick={() => setAuthModalMode(null)}
               className="absolute top-5 right-5 p-2 rounded-xl bg-white/5 hover:bg-white/10 text-zinc-400"
             >
               <X className="w-5 h-5" />
@@ -1516,206 +1697,310 @@ export default function App() {
             <div className="flex items-center gap-2 mb-1">
               <Flame className="w-5 h-5 text-orange-500" />
               <span className="text-xs font-black uppercase tracking-widest text-orange-400">
-                Permanent FSB Account
+                Flame Service Hub Account
               </span>
             </div>
-            <h2 className="text-2xl font-black text-white">Buyer & Seller Registration</h2>
-            <p className="text-xs text-zinc-400 mt-1">
-              Once registered, your account is permanently saved and locked—no repeated registration required.
-            </p>
 
-            <div className="grid grid-cols-2 gap-2 p-1.5 rounded-2xl bg-black/60 border border-white/10 mt-5">
+            <div className="grid grid-cols-2 gap-2 p-1.5 rounded-2xl bg-black/60 border border-white/10 mt-4">
               <button
                 type="button"
-                onClick={() => setRegRole('seller')}
+                onClick={() => {
+                  setAuthError('');
+                  setAuthModalMode('login');
+                }}
                 className={`py-2.5 rounded-xl text-xs font-black transition-all ${
-                  regRole === 'seller'
+                  authModalMode === 'login'
                     ? 'bg-gradient-to-r from-orange-500 to-rose-600 text-white'
                     : 'text-zinc-400 hover:text-white'
                 }`}
               >
-                Seller (Multi-Service)
+                Login
               </button>
               <button
                 type="button"
-                onClick={() => setRegRole('buyer')}
+                onClick={() => {
+                  setAuthError('');
+                  setAuthModalMode('register');
+                }}
                 className={`py-2.5 rounded-xl text-xs font-black transition-all ${
-                  regRole === 'buyer'
+                  authModalMode === 'register'
                     ? 'bg-gradient-to-r from-orange-500 to-rose-600 text-white'
                     : 'text-zinc-400 hover:text-white'
                 }`}
               >
-                Buyer
+                Register
               </button>
             </div>
 
-            <form onSubmit={handleRegister} className="mt-5 space-y-4">
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-bold text-zinc-300 mb-1.5">Full Name</label>
-                  <input
-                    type="text"
-                    required
-                    value={regName}
-                    onChange={(e) => setRegName(e.target.value)}
-                    placeholder="e.g., Adewale Johnson"
-                    className="w-full px-3.5 py-2.5 rounded-xl bg-black/60 border border-white/15 text-xs text-white focus:outline-none focus:border-orange-500"
-                  />
-                </div>
+            {authError && (
+              <div className="mt-4 p-3 rounded-xl bg-rose-500/15 border border-rose-500/40 text-xs font-bold text-rose-200">
+                {authError}
+              </div>
+            )}
+
+            {authModalMode === 'login' ? (
+              <form onSubmit={handleLoginSubmit} className="mt-5 space-y-4">
                 <div>
                   <label className="block text-xs font-bold text-zinc-300 mb-1.5">Email Address</label>
                   <input
                     type="email"
                     required
-                    value={regEmail}
-                    onChange={(e) => setRegEmail(e.target.value)}
+                    value={loginEmail}
+                    onChange={(e) => setLoginEmail(e.target.value)}
                     placeholder="name@example.com"
                     className="w-full px-3.5 py-2.5 rounded-xl bg-black/60 border border-white/15 text-xs text-white focus:outline-none focus:border-orange-500"
                   />
                 </div>
-              </div>
+                <div>
+                  <label className="block text-xs font-bold text-zinc-300 mb-1.5">Password</label>
+                  <input
+                    type="password"
+                    required
+                    value={loginPassword}
+                    onChange={(e) => setLoginPassword(e.target.value)}
+                    placeholder="Your account password"
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-black/60 border border-white/15 text-xs text-white focus:outline-none focus:border-orange-500"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={authBusy}
+                  className="w-full py-3.5 rounded-2xl text-sm font-black bg-gradient-to-r from-orange-500 via-amber-500 to-rose-600 text-white shadow-xl shadow-orange-600/25 hover:brightness-110 disabled:opacity-60"
+                >
+                  {authBusy ? 'Signing in...' : 'Login to Flame Service Hub'}
+                </button>
+              </form>
+            ) : (
+              <form onSubmit={handleRegisterSubmit} className="mt-5 space-y-4">
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setRegRole('seller')}
+                    className={`py-2 rounded-xl text-xs font-bold border ${
+                      regRole === 'seller'
+                        ? 'bg-orange-500/20 border-orange-500 text-white'
+                        : 'bg-black/40 border-white/10 text-zinc-400'
+                    }`}
+                  >
+                    Seller (Multi-Service)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setRegRole('buyer')}
+                    className={`py-2 rounded-xl text-xs font-bold border ${
+                      regRole === 'buyer'
+                        ? 'bg-orange-500/20 border-orange-500 text-white'
+                        : 'bg-black/40 border-white/10 text-zinc-400'
+                    }`}
+                  >
+                    Buyer
+                  </button>
+                </div>
 
-              {regRole === 'seller' && (
-                <>
-                  <div className="p-4 rounded-2xl bg-black/50 border border-white/10 space-y-3">
-                    <div className="text-xs font-black text-white flex items-center gap-1.5">
-                      <ShieldCheck className="w-4 h-4 text-orange-400" />
-                      <span>Required Seller Photo (Duplicate Photo Rejection Active)</span>
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-2">
-                      <label className="cursor-pointer inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-orange-500/20 hover:bg-orange-500/30 text-orange-300 border border-orange-500/40 text-xs font-bold">
-                        <Upload className="w-3.5 h-3.5" />
-                        <span>Choose Photo File</span>
-                        <input type="file" accept="image/*" onChange={handleFileUpload} className="hidden" />
-                      </label>
-
-                      <button
-                        type="button"
-                        onClick={handleGenerateUniquePhoto}
-                        className="px-3 py-2 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/30 text-xs font-bold"
-                      >
-                        Generate Unique Photo
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => verifyPortraitDataUrl(INITIAL_SELLERS[0].avatar)}
-                        className="px-3 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 border border-rose-500/30 text-xs font-bold"
-                      >
-                        Test Duplicate Photo
-                      </button>
-                    </div>
-
-                    {regAvatar && (
-                      <div className="flex items-center gap-3 pt-1">
-                        <img
-                          src={regAvatar}
-                          alt="Seller Portrait"
-                          className="w-14 h-14 rounded-2xl object-cover border-2 border-emerald-400"
-                        />
-                        <div className="text-[11px] text-emerald-300 font-semibold">
-                          Unique portrait registered. You can now offer multiple services.
-                        </div>
-                      </div>
-                    )}
-
-                    {photoStatus.state !== 'idle' && (
-                      <div
-                        className={`p-3 rounded-xl text-xs font-bold flex items-start gap-2 ${
-                          photoStatus.state === 'rejected'
-                            ? 'bg-rose-500/15 text-rose-300 border border-rose-500/40'
-                            : photoStatus.state === 'verified'
-                            ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/40'
-                            : 'bg-amber-500/15 text-amber-200'
-                        }`}
-                      >
-                        {photoStatus.state === 'rejected' ? (
-                          <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5 text-rose-400" />
-                        ) : (
-                          <FileCheck2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-400" />
-                        )}
-                        <span>{photoStatus.message}</span>
-                      </div>
-                    )}
-                  </div>
-
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
-                    <label className="block text-xs font-bold text-zinc-300 mb-2">
-                      Services You Render (Select Multiple)
-                    </label>
-                    <div className="flex flex-wrap gap-1.5 max-h-32 overflow-y-auto p-2 rounded-xl bg-black/40 border border-white/10">
-                      {SERVICE_CATEGORIES.map((srv) => {
-                        const active = regServices.includes(srv);
-                        return (
-                          <button
-                            key={srv}
-                            type="button"
-                            onClick={() => toggleService(srv)}
-                            className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold transition-all ${
-                              active
-                                ? 'bg-orange-500 text-white'
-                                : 'bg-white/5 text-zinc-400 hover:text-white'
-                            }`}
-                          >
-                            {active ? '✓ ' : '+ '}
-                            {srv}
-                          </button>
-                        );
-                      })}
-                    </div>
+                    <label className="block text-xs font-bold text-zinc-300 mb-1.5">Full Name</label>
+                    <input
+                      type="text"
+                      required
+                      value={regName}
+                      onChange={(e) => setRegName(e.target.value)}
+                      placeholder="e.g., Adewale Johnson"
+                      className="w-full px-3.5 py-2.5 rounded-xl bg-black/60 border border-white/15 text-xs text-white focus:outline-none focus:border-orange-500"
+                    />
                   </div>
-                </>
-              )}
+                  <div>
+                    <label className="block text-xs font-bold text-zinc-300 mb-1.5">Email Address</label>
+                    <input
+                      type="email"
+                      required
+                      value={regEmail}
+                      onChange={(e) => setRegEmail(e.target.value)}
+                      placeholder="name@example.com"
+                      className="w-full px-3.5 py-2.5 rounded-xl bg-black/60 border border-white/15 text-xs text-white focus:outline-none focus:border-orange-500"
+                    />
+                  </div>
+                </div>
 
-              <button
-                type="submit"
-                className="w-full py-3.5 rounded-2xl text-sm font-black bg-gradient-to-r from-orange-500 via-amber-500 to-rose-600 text-white shadow-xl shadow-orange-600/25 hover:brightness-110"
-              >
-                {regRole === 'seller'
-                  ? 'Complete Permanent Seller Registration'
-                  : 'Complete Permanent Buyer Registration'}
-              </button>
-            </form>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-bold text-zinc-300 mb-1.5">Password (min 6 chars)</label>
+                    <input
+                      type="password"
+                      required
+                      minLength={6}
+                      value={regPassword}
+                      onChange={(e) => setRegPassword(e.target.value)}
+                      placeholder="Create a password"
+                      className="w-full px-3.5 py-2.5 rounded-xl bg-black/60 border border-white/15 text-xs text-white focus:outline-none focus:border-orange-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-bold text-zinc-300 mb-1.5">Location</label>
+                    <input
+                      type="text"
+                      value={regLocation}
+                      onChange={(e) => setRegLocation(e.target.value)}
+                      placeholder="e.g., Ondo, Nigeria"
+                      className="w-full px-3.5 py-2.5 rounded-xl bg-black/60 border border-white/15 text-xs text-white focus:outline-none focus:border-orange-500"
+                    />
+                  </div>
+                </div>
+
+                {regRole === 'seller' && (
+                  <>
+                    <div className="p-4 rounded-2xl bg-black/50 border border-white/10 space-y-3">
+                      <div className="text-xs font-black text-white flex items-center gap-1.5">
+                        <ShieldCheck className="w-4 h-4 text-orange-400" />
+                        <span>Required Seller Photo (Duplicate Photo Rejection Active)</span>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        <label className="cursor-pointer inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-orange-500/20 hover:bg-orange-500/30 text-orange-300 border border-orange-500/40 text-xs font-bold">
+                          <Upload className="w-3.5 h-3.5" />
+                          <span>Choose Photo File</span>
+                          <input type="file" accept="image/*" onChange={handleFileUpload} className="hidden" />
+                        </label>
+
+                        <button
+                          type="button"
+                          onClick={handleGenerateUniquePhoto}
+                          className="px-3 py-2 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/30 text-xs font-bold"
+                        >
+                          Generate Unique Photo
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => verifyPortraitDataUrl(INITIAL_SELLERS[0].avatar)}
+                          className="px-3 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 border border-rose-500/30 text-xs font-bold"
+                        >
+                          Test Duplicate Photo
+                        </button>
+                      </div>
+
+                      {regAvatar && (
+                        <div className="flex items-center gap-3 pt-1">
+                          <img
+                            src={regAvatar}
+                            alt="Seller Portrait"
+                            className="w-14 h-14 rounded-2xl object-cover border-2 border-emerald-400"
+                          />
+                          <div className="text-[11px] text-emerald-300 font-semibold">
+                            Unique portrait verified. Ready to render multiple services.
+                          </div>
+                        </div>
+                      )}
+
+                      {photoStatus.state !== 'idle' && (
+                        <div
+                          className={`p-3 rounded-xl text-xs font-bold flex items-start gap-2 ${
+                            photoStatus.state === 'rejected'
+                              ? 'bg-rose-500/15 text-rose-300 border border-rose-500/40'
+                              : photoStatus.state === 'verified'
+                              ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/40'
+                              : 'bg-amber-500/15 text-amber-200'
+                          }`}
+                        >
+                          {photoStatus.state === 'rejected' ? (
+                            <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5 text-rose-400" />
+                          ) : (
+                            <FileCheck2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-400" />
+                          )}
+                          <span>{photoStatus.message}</span>
+                        </div>
+                      )}
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-bold text-zinc-300 mb-2">
+                        Services You Render (Select Multiple)
+                      </label>
+                      <div className="flex flex-wrap gap-1.5 max-h-32 overflow-y-auto p-2 rounded-xl bg-black/40 border border-white/10">
+                        {SERVICE_CATEGORIES.map((srv) => {
+                          const active = regServices.includes(srv);
+                          return (
+                            <button
+                              key={srv}
+                              type="button"
+                              onClick={() => toggleService(srv)}
+                              className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold transition-all ${
+                                active
+                                  ? 'bg-orange-500 text-white'
+                                  : 'bg-white/5 text-zinc-400 hover:text-white'
+                              }`}
+                            >
+                              {active ? '✓ ' : '+ '}
+                              {srv}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={authBusy}
+                  className="w-full py-3.5 rounded-2xl text-sm font-black bg-gradient-to-r from-orange-500 via-amber-500 to-rose-600 text-white shadow-xl shadow-orange-600/25 hover:brightness-110 disabled:opacity-60"
+                >
+                  {authBusy
+                    ? 'Saving to Supabase Auth...'
+                    : regRole === 'seller'
+                    ? 'Complete Seller Registration'
+                    : 'Complete Buyer Registration'}
+                </button>
+              </form>
+            )}
           </div>
         </div>
       )}
 
-      {/* PERMANENT REGISTERED PROFILE MODAL (NO RE-REGISTRATION) */}
-      {showProfileModal && currentUser && (
+      {/* PROFILE VIEWER MODAL (FOR CURRENT USER OR ANY OTHER USER/SELLER) */}
+      {viewedProfile && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-xl">
-          <div className="relative w-full max-w-md rounded-3xl bg-[#111116] border border-emerald-500/30 p-6 shadow-2xl">
+          <div className="relative w-full max-w-md rounded-3xl bg-[#111116] border border-white/15 p-6 shadow-2xl">
             <button
-              onClick={() => setShowProfileModal(false)}
-              className="absolute top-5 right-5 p-2 rounded-xl bg-white/5 text-zinc-400"
+              onClick={() => setViewedProfile(null)}
+              className="absolute top-5 right-5 p-2 rounded-xl bg-white/5 text-zinc-400 hover:text-white"
             >
               <X className="w-5 h-5" />
             </button>
 
             <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 mb-4">
-              <BadgeCheck className="w-4 h-4" /> Permanently Registered Account
+              <BadgeCheck className="w-4 h-4" /> Verified FSB Profile
             </div>
 
             <div className="flex items-center gap-4">
               <img
-                src={currentUser.avatar}
-                alt={currentUser.name}
-                className="w-16 h-16 rounded-2xl object-cover border-2 border-emerald-400"
+                src={viewedProfile.avatar}
+                alt={viewedProfile.name}
+                className="w-16 h-16 rounded-2xl object-cover border-2 border-orange-400/60"
               />
               <div>
-                <h3 className="text-lg font-black text-white">{currentUser.name}</h3>
-                <p className="text-xs text-zinc-400">{currentUser.email}</p>
-                <span className="inline-block mt-1 px-2.5 py-0.5 rounded-md text-[10px] font-black uppercase bg-orange-500/20 text-orange-300 border border-orange-500/30">
-                  {currentUser.role} • Locked
-                </span>
+                <h3 className="text-lg font-black text-white">{viewedProfile.name}</h3>
+                {viewedProfile.email && (
+                  <p className="text-xs text-zinc-400">{viewedProfile.email}</p>
+                )}
+                <div className="flex items-center gap-2 mt-1.5 flex-wrap">
+                  <span className="px-2.5 py-0.5 rounded-md text-[10px] font-black uppercase bg-orange-500/20 text-orange-300 border border-orange-500/30">
+                    {viewedProfile.role || 'seller'}
+                  </span>
+                  {viewedProfile.location && (
+                    <span className="inline-flex items-center gap-1 text-[11px] text-zinc-300">
+                      <MapPin className="w-3 h-3 text-orange-400" /> {viewedProfile.location}
+                    </span>
+                  )}
+                </div>
               </div>
             </div>
 
-            {currentUser.role === 'seller' && (currentUser.services || []).length > 0 && (
+            {(viewedProfile.services || []).length > 0 && (
               <div className="mt-5">
-                <div className="text-xs font-bold text-zinc-300 mb-2">Registered Services</div>
+                <div className="text-xs font-bold text-zinc-300 mb-2">Services Rendered</div>
                 <div className="flex flex-wrap gap-1.5">
-                  {currentUser.services.map((srv) => (
+                  {viewedProfile.services.map((srv) => (
                     <span
                       key={srv}
                       className="px-2.5 py-1 rounded-lg text-[11px] font-bold bg-white/5 text-zinc-200 border border-white/10"
@@ -1727,12 +2012,31 @@ export default function App() {
               </div>
             )}
 
-            <button
-              onClick={() => setShowProfileModal(false)}
-              className="mt-6 w-full py-3 rounded-2xl text-xs font-black bg-emerald-500 text-zinc-950 hover:bg-emerald-400"
-            >
-              Continue to Marketplace
-            </button>
+            <div className="mt-6 flex gap-2">
+              {currentUser && viewedProfile.email === currentUser.email && (
+                <button
+                  type="button"
+                  onClick={handleLogout}
+                  className="px-4 py-3 rounded-2xl text-xs font-bold bg-rose-500/15 hover:bg-rose-500/25 text-rose-200 border border-rose-500/30 flex items-center gap-1.5"
+                >
+                  <LogOut className="w-4 h-4" />
+                  <span>Logout</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  const targetSeller =
+                    sellers.find((s) => s.name === viewedProfile.name) || viewedProfile;
+                  setViewedProfile(null);
+                  setActiveChatSeller(targetSeller);
+                  setActiveTab('messages');
+                }}
+                className="flex-1 py-3 rounded-2xl text-xs font-black bg-gradient-to-r from-orange-500 to-rose-600 text-white"
+              >
+                Message User
+              </button>
+            </div>
           </div>
         </div>
       )}
