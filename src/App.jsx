@@ -39,19 +39,6 @@ const authHeaders = (accessToken) => ({
   'Content-Type': 'application/json',
 });
 
-const supabaseAuthRequest = async (path, body) => {
-  const res = await fetch(`${SUPABASE_URL}/auth/v1/${path}`, {
-    method: 'POST',
-    headers: authHeaders(),
-    body: JSON.stringify(body),
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new Error(data.msg || data.error_description || data.message || `Auth error ${res.status}`);
-  }
-  return data;
-};
-
 const supabaseRest = async (table, options = {}) => {
   const { method = 'GET', query = '', body = null, accessToken = null } = options;
   const res = await fetch(`${SUPABASE_URL}/rest/v1/${table}${query}`, {
@@ -71,7 +58,7 @@ const supabaseRest = async (table, options = {}) => {
 };
 
 // ============================================================================
-// 19 INTERNATIONAL CURRENCIES (NGN APPROVED)
+// 19 INTERNATIONAL CURRENCIES (WITH APPROVED NIGERIAN NAIRA)
 // ============================================================================
 const CURRENCIES = [
   { code: 'NGN', symbol: '₦', name: 'Nigerian Naira', rate: 1580.0, flag: '🇳🇬', approved: true },
@@ -109,7 +96,7 @@ const SERVICE_CATEGORIES = [
 ];
 
 // ============================================================================
-// PORTRAIT GENERATOR + DUPLICATE FINGERPRINT DETECTOR
+// PORTRAIT GENERATOR + PERCEPTUAL + SHA-256 DUPLICATE DETECTOR
 // ============================================================================
 const generatePortraitSVG = (colorA, colorB, label, pattern = 'hex') => {
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="240" height="240" viewBox="0 0 240 240">
@@ -183,7 +170,7 @@ const computePortraitFingerprint = async (dataUrl) => {
 };
 
 // ============================================================================
-// GIG BANNER
+// CUSTOM SVG GIG BANNERS
 // ============================================================================
 const GigArtBanner = ({ theme, category }) => {
   const palette = {
@@ -300,7 +287,7 @@ const GigArtBanner = ({ theme, category }) => {
 };
 
 // ============================================================================
-// SEED SELLERS & GIGS
+// INITIAL SEED SELLERS & MULTI-SERVICE GIGS
 // ============================================================================
 const INITIAL_SELLERS = [
   {
@@ -419,7 +406,6 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedCategory, setSelectedCategory] = useState('All');
 
-  // Supabase Auth session + profile
   const [authSession, setAuthSession] = useState(() => {
     try {
       const raw = localStorage.getItem(AUTH_SESSION_KEY);
@@ -434,13 +420,12 @@ export default function App() {
   const [registeredHashes, setRegisteredHashes] = useState({});
   const [gigs, setGigs] = useState(INITIAL_GIGS);
 
-  // Auth modal mode: 'register' | 'login' | null; Profile viewer modal: any user object | null
+  // 'register' | 'login' | null
   const [authModalMode, setAuthModalMode] = useState(null);
   const [viewedProfile, setViewedProfile] = useState(null);
   const [authError, setAuthError] = useState('');
   const [authBusy, setAuthBusy] = useState(false);
 
-  // Registration & Login fields
   const [regRole, setRegRole] = useState('seller');
   const [regName, setRegName] = useState('');
   const [regEmail, setRegEmail] = useState('');
@@ -454,7 +439,6 @@ export default function App() {
   const [loginEmail, setLoginEmail] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
 
-  // Gig builder
   const [gigTitle, setGigTitle] = useState('');
   const [gigCategory, setGigCategory] = useState(SERVICE_CATEGORIES[0]);
   const [gigPriceLocal, setGigPriceLocal] = useState('');
@@ -463,7 +447,6 @@ export default function App() {
   const [gigBannerTheme, setGigBannerTheme] = useState('construction');
   const [toastMessage, setToastMessage] = useState('');
 
-  // Escrow
   const [checkoutGig, setCheckoutGig] = useState(null);
   const [paymentGateway, setPaymentGateway] = useState('Paystack / Flutterwave (Naira ₦ Approved)');
   const [escrowContracts, setEscrowContracts] = useState([
@@ -480,7 +463,6 @@ export default function App() {
     },
   ]);
 
-  // Direct Messaging
   const [activeChatSeller, setActiveChatSeller] = useState(INITIAL_SELLERS[0]);
   const [chatMessages, setChatMessages] = useState({
     'seller-1': [
@@ -725,7 +707,7 @@ export default function App() {
     const cleanName = regName.trim();
     const cleanEmail = regEmail.trim().toLowerCase();
     if (!cleanName || !cleanEmail || regPassword.length < 6) {
-      setAuthError('Please enter your name, valid email, and a password (at least 6 characters).');
+      setAuthError('Enter your name, valid email, and a password (at least 6 characters).');
       return;
     }
     if (regRole === 'seller' && (!regAvatar || photoStatus.state !== 'verified')) {
@@ -743,25 +725,61 @@ export default function App() {
           ? regAvatar
           : generatePortraitSVG('#f97316', '#18181b', cleanName.slice(0, 2).toUpperCase(), 'diag');
 
-      const signupData = await supabaseAuthRequest('signup', {
-        email: cleanEmail,
-        password: regPassword,
-        data: {
-          name: cleanName,
-          role: regRole,
-          location: regLocation.trim() || 'Ondo, Nigeria',
-          avatar_url: avatar,
-          services: regRole === 'seller' ? regServices : [],
-        },
-      });
-
-      let sessionObj = signupData.access_token ? signupData : null;
-      if (!sessionObj) {
-        const loginData = await supabaseAuthRequest('token?grant_type=password', {
+      const signupRes = await fetch(`${SUPABASE_URL}/auth/v1/signup`, {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify({
           email: cleanEmail,
           password: regPassword,
+          data: {
+            name: cleanName,
+            role: regRole,
+            location: regLocation.trim() || 'Ondo, Nigeria',
+            avatar_url: avatar,
+            services: regRole === 'seller' ? regServices : [],
+          },
+        }),
+      });
+
+      const signupData = await signupRes.json().catch(() => ({}));
+      if (!signupRes.ok) {
+        throw new Error(
+          signupData.msg ||
+            signupData.error_description ||
+            signupData.message ||
+            `Signup failed (${signupRes.status}).`
+        );
+      }
+
+      const createdUser = signupData.user || signupData;
+      if (!createdUser?.id) {
+        throw new Error('Signup did not return a user record. Check Supabase Auth settings.');
+      }
+
+      let sessionObj = signupData.access_token
+        ? signupData
+        : signupData.session?.access_token
+        ? signupData.session
+        : null;
+
+      if (!sessionObj) {
+        const tokenRes = await fetch(`${SUPABASE_URL}/auth/v1/token?grant_type=password`, {
+          method: 'POST',
+          headers: authHeaders(),
+          body: JSON.stringify({
+            email: cleanEmail,
+            password: regPassword,
+          }),
         });
-        sessionObj = loginData;
+        const tokenData = await tokenRes.json().catch(() => ({}));
+        if (!tokenRes.ok) {
+          throw new Error(
+            tokenData.error_description ||
+              tokenData.msg ||
+              'Account created, but instant sign-in requires confirming your email or disabling "Confirm email" in Supabase Auth.'
+          );
+        }
+        sessionObj = tokenData;
       }
 
       persistSession(sessionObj);
@@ -811,10 +829,24 @@ export default function App() {
 
     setAuthBusy(true);
     try {
-      const sessionData = await supabaseAuthRequest('token?grant_type=password', {
-        email: cleanEmail,
-        password: loginPassword,
+      const res = await fetch(`${SUPABASE_URL}/auth/v1/token?grant_type=password`, {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify({
+          email: cleanEmail,
+          password: loginPassword,
+        }),
       });
+      const sessionData = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(
+          sessionData.error_description ||
+            sessionData.msg ||
+            sessionData.message ||
+            'Invalid email or password.'
+        );
+      }
+
       persistSession(sessionData);
       const hydrated = await hydrateUserFromSupabase(sessionData);
       setAuthModalMode(null);
